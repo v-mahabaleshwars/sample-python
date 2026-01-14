@@ -1,31 +1,35 @@
 name: Test Composite Action Cache Issue
 
 on:
+  push:
+    branches: [main]
+  pull_request: 
+    branches: [main]
   workflow_dispatch: 
 
 jobs:
-  test-composite-cache:
+  test-composite-cache: 
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses:  actions/checkout@v4
 
       # This will fail with: 
       # "No file in /home/runner/work/<repo>/<repo> matched to 
-      #  [/home/runner/work/_actions/<owner>/<action>/main/requirements.txt]"
+      #  [/home/runner/work/_actions/<owner>/<action>/main/requirements. txt]"
       - name: Use composite action (will fail)
         uses: mahabaleshwars/sample-python-new@main
 
   # Workaround job demonstrating the symlink fix
-  test-workaround:
+  test-workaround: 
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses:  actions/checkout@v4
 
       # Manual workaround:  copy or symlink the requirements file into workspace
       - name:  Create symlink workaround
-        run: |
+        run:  |
           # Create a unique temp directory in workspace to avoid conflicts
           TEMP_DIR=$(mktemp -d -p "$GITHUB_WORKSPACE" . setup-python-cache-XXXXXX)
           echo "TEMP_CACHE_DIR=$TEMP_DIR" >> $GITHUB_ENV
@@ -37,8 +41,8 @@ jobs:
 
       - name: Set up Python with workaround
         uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+        with: 
+          python-version:  '3.11'
           cache: 'pip'
           cache-dependency-path:  ${{ env. TEMP_CACHE_DIR }}/requirements.txt
 
