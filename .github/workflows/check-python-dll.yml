@@ -1,0 +1,56 @@
+name: Check Python 3.15.2 Windows DLLs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: windows-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15.2'
+          architecture: 'x64'
+
+      - name: Inspect Python installation
+        shell: python
+        run: |
+          import platform
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          print("Windows:", platform.platform())
+          print("Python:", sys.version)
+          print("Executable:", sys.executable)
+          print("Base prefix:", sys.base_prefix)
+          print("Free-threaded:",
+                bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+
+          base = Path(sys.base_prefix)
+          for relative in (
+              "python315.dll",
+              "python3.dll",
+              "python3t.dll",
+              "abi3t-compat/python3t.dll",
+          ):
+              candidate = base / relative
+              print(f"{candidate}: exists={candidate.is_file()}")
+
+      - name: Install reported cryptography version
+        run: python -m pip install cryptography==50.0.2
+
+      - name: Check native extension import before packaging
+        shell: python
+        run: |
+          import cryptography
+          import cryptography.hazmat.bindings._rust as rust
+
+          print("cryptography:", cryptography.__version__)
+          print("Native extension:", rust.__file__)
+          print("Native extension import succeeded.")
