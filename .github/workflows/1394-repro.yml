@@ -1,0 +1,54 @@
+name: Check python3t.dll (python.org installer)
+
+on: workflow_dispatch
+
+jobs:
+  official-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Install Python 3.15.2 from python.org
+        shell: pwsh
+        run: |
+          $url    = "https://www.python.org/ftp/python/3.15.2/python-3.15.2-amd64.exe"
+          $exe    = "$env:RUNNER_TEMP\python-3.15.2-amd64.exe"
+          $target = "$env:RUNNER_TEMP\py3152"
+          Invoke-WebRequest $url -OutFile $exe
+          $p = Start-Process $exe -Wait -PassThru -ArgumentList @(
+            "/quiet", "InstallAllUsers=0", "TargetDir=$target",
+            "PrependPath=0", "Include_launcher=0", "Include_test=0", "Shortcuts=0",
+            "/log", "$env:RUNNER_TEMP\python-install.log")
+          if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
+          if (-not (Test-Path "$target\python.exe")) { throw "python.exe not found in $target" }
+          "PY=$target\python.exe" >> $env:GITHUB_ENV
+
+      - name: Inspect Python installation
+        shell: pwsh
+        run: |
+          & $env:PY -c @'
+          import sys, pathlib, sysconfig
+          base = pathlib.Path(sys.base_prefix)
+          print("Python:", sys.version)
+          print("Executable:", sys.executable)
+          print("Base prefix:", base)
+          print("Free-threaded:", bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+          for rel in ["python315.dll", "python3.dll", "python3t.dll", r"abi3t-compat\python3t.dll"]:
+              p = base / rel
+              print(f"{p}: exists={p.is_file()}")
+          '@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install cryptography 50.0.2
+        shell: pwsh
+        run: |
+          & $env:PY -m pip install cryptography==50.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Import native extension and check DLL dependencies
+        shell: pwsh
+        run: |
+          $pyd = & $env:PY -c "import cryptography.hazmat.bindings._rust as r; print(r.__file__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Native extension import succeeded: $pyd"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          & $dumpbin.FullName /DEPENDENTS $pyd
