@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Set up GraalPy
         id: graalpy
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: davidhewitt/setup-python@fix-graalpy
         with:
           python-version: graalpy-25.0.1
           architecture: x64
