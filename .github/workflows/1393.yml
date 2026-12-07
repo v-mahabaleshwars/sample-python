@@ -1,0 +1,38 @@
+name: Reproduce Windows GraalPy python-path bug
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    runs-on: windows-latest
+    steps:
+      - name: Set up GraalPy
+        id: graalpy
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: graalpy-25.0.1
+          architecture: x64
+
+      - name: Check the reported executable path
+        shell: pwsh
+        env:
+          REPORTED_PYTHON: ${{ steps.graalpy.outputs.python-path }}
+        run: |
+          $installedPython = Join-Path $env:pythonLocation 'bin\python.exe'
+          Write-Host "Reported python-path: $env:REPORTED_PYTHON"
+          Write-Host "Installed executable: $installedPython"
+
+          & $installedPython --version
+          if ($LASTEXITCODE -ne 0) {
+            throw 'The installed GraalPy executable did not run; this does not confirm the output bug.'
+          }
+
+          if (-not (Test-Path -LiteralPath $env:REPORTED_PYTHON -PathType Leaf)) {
+            throw "python-path points to a missing file: $env:REPORTED_PYTHON"
+          }
+
+          & $env:REPORTED_PYTHON --version
+          exit $LASTEXITCODE
