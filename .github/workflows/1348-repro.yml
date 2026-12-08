@@ -13,7 +13,7 @@ jobs:
       contents: read
     runs-on: windows-latest
     steps:
-    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+    - uses: v-jitenderpalsingh/setup-python@test-pypy
       with:
         python-version: pypy-3.11
     - name: Downgrade pip
