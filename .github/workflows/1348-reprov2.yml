@@ -68,7 +68,6 @@ jobs:
       - name: Setup PyPy (baseline)
         if: matrix.variant == 'baseline'
         id: setup_baseline
-        continue-on-error: true
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         env:
           PIP_NO_INDEX: "1"
@@ -79,7 +78,6 @@ jobs:
       - name: Setup PyPy (PR)
         if: matrix.variant == 'pr'
         id: setup_pr
-        continue-on-error: true
         uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
         env:
           PIP_NO_INDEX: "1"
