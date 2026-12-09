@@ -1,24 +1,180 @@
-
-name: PyPy pip bug MRE
+name: setup-python PR 1 concern checks
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  OLD_ACTION_NOTE: "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 (v6.3.0)"
+  PR_ACTION_NOTE: "v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e (PR head)"
+
 jobs:
-  demonstrate:
-    name: Demonstrate PyPy pip issue
-    permissions:
-      contents: read
-    runs-on: windows-latest
+  # ---------------------------------------------------------------
+  # Concern 1: --only-binary :all: with a source-only pip index.
+  # A local folder stands in for a mirror that provides pip only
+  # as an sdist. The build tools are included as wheels so the
+  # baseline can build pip from source without network access.
+  # ---------------------------------------------------------------
+  only-binary-baseline:
+    name: "only-binary: baseline (old action)"
+    runs-on: ubuntu-latest
     steps:
-    - uses: v-jitenderpalsingh/setup-python@test-pypy
-      with:
-        python-version: pypy-3.11
-    - name: Downgrade pip
-      run: |
-        python -m pip install "pip==26.1.2"
-    - name: Use pip
-      run: |
-        python -m pip install -U requests
+      - name: Helper Python for preparing the local index
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+
+      - name: Build local index (pip sdist only + build-tool wheels)
+        shell: bash
+        run: |
+          mkdir local-index
+          python - <<'EOF'
+          import json, urllib.request, pathlib
+          d = pathlib.Path("local-index")
+          info = json.load(urllib.request.urlopen("https://pypi.org/pypi/pip/json"))
+          sdist = [u for u in info["urls"] if u["packagetype"] == "sdist"][0]
+          urllib.request.urlretrieve(sdist["url"], d / sdist["filename"])
+          print("pip latest:", info["info"]["version"], "sdist:", sdist["filename"])
+          EOF
+          python -m pip download --only-binary :all: --dest local-index setuptools wheel flit_core
+          echo "--- local-index contents ---"
+          ls -1 local-index
+          if ls local-index | grep -E '^pip-.*\.whl$'; then echo "ERROR: pip wheel present"; exit 1; fi
+
+      - name: Setup PyPy with OLD action (source-only pip available)
+        id: setup
+        continue-on-error: true
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        env:
+          PIP_NO_INDEX: "1"
+          PIP_FIND_LINKS: ${{ github.workspace }}/local-index
+        with:
+          python-version: pypy-3.11
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          echo "SETUP OUTCOME (baseline): ${{ steps.setup.outcome }}"
+          python -c "import sys, pip; print(sys.version); print('pip', pip.__version__)" || true
+
+  only-binary-pr:
+    name: "only-binary: PR head"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Helper Python for preparing the local index
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+
+      - name: Build local index (pip sdist only + build-tool wheels)
+        shell: bash
+        run: |
+          mkdir local-index
+          python - <<'EOF'
+          import json, urllib.request, pathlib
+          d = pathlib.Path("local-index")
+          info = json.load(urllib.request.urlopen("https://pypi.org/pypi/pip/json"))
+          sdist = [u for u in info["urls"] if u["packagetype"] == "sdist"][0]
+          urllib.request.urlretrieve(sdist["url"], d / sdist["filename"])
+          print("pip latest:", info["info"]["version"], "sdist:", sdist["filename"])
+          EOF
+          python -m pip download --only-binary :all: --dest local-index setuptools wheel flit_core
+          echo "--- local-index contents ---"
+          ls -1 local-index
+          if ls local-index | grep -E '^pip-.*\.whl$'; then echo "ERROR: pip wheel present"; exit 1; fi
+
+      - name: Setup PyPy with PR action (source-only pip available)
+        id: setup
+        continue-on-error: true
+        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        env:
+          PIP_NO_INDEX: "1"
+          PIP_FIND_LINKS: ${{ github.workspace }}/local-index
+        with:
+          python-version: pypy-3.11
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          echo "SETUP OUTCOME (PR): ${{ steps.setup.outcome }}"
+          python -c "import sys, pip; print(sys.version); print('pip', pip.__version__)" || true
+
+  # ---------------------------------------------------------------
+  # Concern 2: a PyPy install already in the tool cache (as on a
+  # persistent self-hosted runner) is not repaired by the PR.
+  # The old action fills the cache; the PR action then runs in the
+  # same job, finds the cached copy, and skips its own pip setup.
+  # ---------------------------------------------------------------
+  cached-install:
+    name: "cache: old install, then PR action"
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Populate tool cache with OLD action
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: pypy-3.11
+
+      - name: Run PR action (expect cache hit, no pip reinstall)
+        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        with:
+          python-version: pypy-3.11
+
+      - name: Compare pip metadata version with pip code version
+        id: consistency
+        continue-on-error: true
+        run: |
+          python -c "import importlib.metadata as m, pip; md=m.version('pip'); code=pip.__version__; print('metadata', md, 'code', code); assert md == code, 'MISMATCH'"
+
+      - name: Downgrade pip and use it
+        id: downgrade
+        continue-on-error: true
+        run: |
+          python -m pip install "pip==26.1.2"
+          python -m pip install -U requests
+
+      - name: Report
+        if: always()
+        run: |
+          echo "CONSISTENCY OUTCOME: ${{ steps.consistency.outcome }}"
+          echo "DOWNGRADE+USE OUTCOME: ${{ steps.downgrade.outcome }}"
+
+  # ---------------------------------------------------------------
+  # Control: the fix on other operating systems and PyPy versions,
+  # starting from a fresh install.
+  # ---------------------------------------------------------------
+  pr-matrix:
+    name: "PR: ${{ matrix.os }} / ${{ matrix.pypy }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        pypy: [pypy-3.10, pypy-3.11]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Setup PyPy with PR action
+        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        with:
+          python-version: ${{ matrix.pypy }}
+
+      - name: pip metadata version equals pip code version
+        run: |
+          python -c "import importlib.metadata as m, pip; md=m.version('pip'); code=pip.__version__; print('metadata', md, 'code', code); assert md == code, 'MISMATCH'"
+
+      - name: Downgrade pip
+        run: python -m pip install "pip==26.1.2"
+
+      - name: No leftover files from the newer pip
+        run: |
+          python -c "import pip, pip._internal.build_env as b; print('pip', pip.__version__, b.__file__); assert b.__file__.endswith('build_env.py'), 'stale build_env package'"
+
+      - name: Use pip
+        run: python -m pip install -U requests
