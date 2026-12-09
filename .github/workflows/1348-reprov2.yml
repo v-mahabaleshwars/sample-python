@@ -1,0 +1,131 @@
+name: setup-python PR 1 concern checks v2
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A: Is the runner image's pre-installed PyPy already inconsistent?
+  #    No setup-python step runs in this job.
+  preinstalled-state:
+    name: "preinstalled: ${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Inspect pre-installed PyPy in the tool cache
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TOOL_CACHE 'PyPy'
+          if (-not (Test-Path $root)) { "NO PREINSTALLED PYPY at $root"; exit 0 }
+          Get-ChildItem $root -Recurse -Depth 1 | Select-Object FullName
+          $pys = Get-ChildItem $root -Recurse -Include 'python','python.exe' -File |
+                 Where-Object { $_.FullName -match '[\\/](bin[\\/])?python(\.exe)?$' }
+          foreach ($py in $pys) {
+            "=== $($py.FullName)"
+            & $py.FullName -c "import importlib.metadata as m, pip, glob, os; print('metadata', m.version('pip'), 'code', pip.__version__); d=os.path.dirname(os.path.dirname(pip.__file__)); print('dist-info:', sorted(os.path.basename(p) for p in glob.glob(os.path.join(d,'pip-*.dist-info'))))"
+          }
+
+  # B/C: --only-binary concern, with a forced cache miss
+  only-binary:
+    name: "only-binary: ${{ matrix.variant }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, pr]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Helper Python for preparing the local index
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+
+      - name: Build local index (pip sdist only + build-tool wheels)
+        shell: bash
+        run: |
+          mkdir local-index
+          python - <<'EOF'
+          import json, urllib.request, pathlib
+          d = pathlib.Path("local-index")
+          info = json.load(urllib.request.urlopen("https://pypi.org/pypi/pip/json"))
+          sdist = [u for u in info["urls"] if u["packagetype"] == "sdist"][0]
+          urllib.request.urlretrieve(sdist["url"], d / sdist["filename"])
+          print("pip latest:", info["info"]["version"], "sdist:", sdist["filename"])
+          EOF
+          python -m pip download --only-binary :all: --dest local-index setuptools wheel flit_core
+          ls -1 local-index
+          if ls local-index | grep -E '^pip-.*\.whl$'; then echo "ERROR: pip wheel present"; exit 1; fi
+
+      - name: Force cache miss (remove pre-installed PyPy)
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TOOL_CACHE 'PyPy') -ErrorAction SilentlyContinue
+          "PyPy cache present after removal: $(Test-Path (Join-Path $env:RUNNER_TOOL_CACHE 'PyPy'))"
+
+      - name: Setup PyPy (baseline)
+        if: matrix.variant == 'baseline'
+        id: setup_baseline
+        continue-on-error: true
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        env:
+          PIP_NO_INDEX: "1"
+          PIP_FIND_LINKS: ${{ github.workspace }}/local-index
+        with:
+          python-version: pypy-3.11
+
+      - name: Setup PyPy (PR)
+        if: matrix.variant == 'pr'
+        id: setup_pr
+        continue-on-error: true
+        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        env:
+          PIP_NO_INDEX: "1"
+          PIP_FIND_LINKS: ${{ github.workspace }}/local-index
+        with:
+          python-version: pypy-3.11
+
+      - name: Report
+        if: always()
+        shell: bash
+        run: |
+          echo "SETUP OUTCOME baseline=${{ steps.setup_baseline.outcome }} pr=${{ steps.setup_pr.outcome }}"
+          python -c "import sys, importlib.metadata as m, pip; print(sys.version); print('metadata', m.version('pip'), 'code', pip.__version__)" || true
+
+  # D: The PR fix on fresh installs on all OSes (forced cache miss)
+  pr-matrix-fresh:
+    name: "PR fresh: ${{ matrix.os }} / ${{ matrix.pypy }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        pypy: [pypy-3.10, pypy-3.11]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Force cache miss (remove pre-installed PyPy)
+        shell: pwsh
+        run: Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TOOL_CACHE 'PyPy') -ErrorAction SilentlyContinue
+
+      - name: Setup PyPy with PR action
+        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        with:
+          python-version: ${{ matrix.pypy }}
+
+      - name: Exactly one pip record, matching the code
+        run: |
+          python -c "import importlib.metadata as m, pip, glob, os; d=os.path.dirname(os.path.dirname(pip.__file__)); di=glob.glob(os.path.join(d,'pip-*.dist-info')); print('metadata', m.version('pip'), 'code', pip.__version__, 'dist-info', [os.path.basename(p) for p in di]); assert len(di)==1 and m.version('pip')==pip.__version__"
+
+      - name: Downgrade pip
+        run: python -m pip install "pip==26.1.2"
+
+      - name: No leftover files from newer pip
+        run: |
+          python -c "import pip, pip._internal.build_env as b; print('pip', pip.__version__, b.__file__); assert b.__file__.endswith('build_env.py')"
+
+      - name: Use pip
+        run: python -m pip install -U requests
