@@ -78,7 +78,7 @@ jobs:
       - name: Setup PyPy (PR)
         if: matrix.variant == 'pr'
         id: setup_pr
-        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        uses: v-jitenderpalsingh/setup-python@test-pypy
         env:
           PIP_NO_INDEX: "1"
           PIP_FIND_LINKS: ${{ github.workspace }}/local-index
@@ -110,7 +110,7 @@ jobs:
         run: Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TOOL_CACHE 'PyPy') -ErrorAction SilentlyContinue
 
       - name: Setup PyPy with PR action
-        uses: v-jitenderpalsingh/setup-python@5a757037bdd0d0e84c40df38af909a2c66fe781e
+        uses: v-jitenderpalsingh/setup-python@test-pypy
         with:
           python-version: ${{ matrix.pypy }}
 
