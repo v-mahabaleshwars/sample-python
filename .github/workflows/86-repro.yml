@@ -1,0 +1,78 @@
+name: Smoke test Windows debug Python
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: CPython 3.14.11 (${{ matrix.variant }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: release
+            debug_build: 'false'
+            cache_arch: x64
+          - variant: debug
+            debug_build: 'true'
+            cache_arch: x64-debug
+
+    steps:
+      - name: Start with an empty tool cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'python-fork-smoke-cache'
+          New-Item -ItemType Directory -Path $cache -ErrorAction Stop | Out-Null
+          "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+      - name: Install Python from the fork
+        id: setup
+        uses: v-mahabaleshwars/setup-python@24379d545401875379fafd593fe873ca5bc8d302
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+          windows-debug-build: ${{ matrix.debug_build }}
+          mirror: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/windows-debug-mirror
+
+      - name: Verify the selected Python
+        shell: pwsh
+        env:
+          PYTHON_PATH_OUTPUT: ${{ steps.setup.outputs.python-path }}
+          EXPECTED_ARCH: ${{ matrix.cache_arch }}
+          EXPECTED_DEBUG: ${{ matrix.debug_build }}
+        run: |
+          $root = Join-Path $env:AGENT_TOOLSDIRECTORY 'Python\3.14.11'
+          $expected = Join-Path $root "$env:EXPECTED_ARCH\python.exe"
+          $pathPython = (Get-Command python -ErrorAction Stop).Path
+
+          Write-Host "python-path output: $env:PYTHON_PATH_OUTPUT"
+          Write-Host "Python on PATH:     $pathPython"
+
+          if ($env:PYTHON_PATH_OUTPUT -ne $expected -or $pathPython -ne $expected) {
+            throw "Expected python-path and PATH to both select $expected"
+          }
+
+          $marker = Join-Path $root "$env:EXPECTED_ARCH.complete"
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "Missing completion marker: $marker"
+          }
+
+          @'
+          import sys
+
+          expected_debug = sys.argv[1] == "true"
+          actual_debug = hasattr(sys, "gettotalrefcount")
+          print(f"Python version: {sys.version.split()[0]}")
+          print(f"Debug build: {actual_debug}")
+
+          if sys.version_info[:3] != (3, 14, 11) or actual_debug != expected_debug:
+              raise SystemExit("Unexpected CPython version or build type")
+          '@ | python -I - $env:EXPECTED_DEBUG
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python verification failed"
+          }
