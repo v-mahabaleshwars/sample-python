@@ -1,0 +1,374 @@
+name: Test Windows Python debug and precompiled stdlib
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    name: Debug=${{ matrix.debug }} | Precompile=${{ matrix.precompile }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        debug: ['false', 'true']
+        precompile: ['false', 'true']
+
+    env:
+      PYTHON_VERSION: '3.14.11'
+      MIRROR: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/windows-debug-mirror
+      EXPECTED_DEBUG: ${{ matrix.debug }}
+      COLD_PRECOMPILE: ${{ matrix.precompile }}
+      WARM_PRECOMPILE: ${{ matrix.precompile == 'false' && 'true' || 'false' }}
+
+    steps:
+      - name: Create isolated Python tool cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'python-feature-validation'
+
+          if (Test-Path -LiteralPath $cache) {
+            throw "Expected an empty tool cache: $cache"
+          }
+
+          New-Item -ItemType Directory -Path $cache |
+            Out-Null
+
+          "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+          Write-Host "Tool cache: $cache"
+
+      - name: Setup Python - fresh installation
+        id: cold
+        uses: v-mahabaleshwars/setup-python@feature/precompiled-stdlib-debug-binaries
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+          windows-debug-build: ${{ matrix.debug }}
+          windows-precompile-stdlib: ${{ matrix.precompile }}
+          mirror: ${{ env.MIRROR }}
+
+      - name: Verify Python distribution and installation
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.cold.outputs.python-path }}
+          SELECTED_VERSION: ${{ steps.cold.outputs.python-version }}
+        run: |
+          $arch = if ($env:EXPECTED_DEBUG -eq 'true') {
+            'x64-debug'
+          } else {
+            'x64'
+          }
+
+          $root = Join-Path $env:AGENT_TOOLSDIRECTORY "Python\$env:PYTHON_VERSION"
+          $installDir = Join-Path $root $arch
+          $expected = Join-Path $installDir 'python.exe'
+          $marker = Join-Path $root "$arch.complete"
+          $pathPython = (Get-Command python -ErrorAction Stop).Path
+
+          Write-Host "========== Python configuration =========="
+          Write-Host "Requested debug: $env:EXPECTED_DEBUG"
+          Write-Host "Requested precompilation: $env:COLD_PRECOMPILE"
+          Write-Host "Python version output: $env:SELECTED_VERSION"
+          Write-Host "Python installation: $installDir"
+          Write-Host "python-path output: $env:SELECTED_PYTHON"
+          Write-Host "Python on PATH: $pathPython"
+          Write-Host "Cache architecture: $arch"
+
+          if ($env:SELECTED_VERSION -ne $env:PYTHON_VERSION) {
+            throw "Unexpected Python version"
+          }
+
+          if ($env:SELECTED_PYTHON -ne $expected) {
+            throw "Incorrect python-path output"
+          }
+
+          if ($pathPython -ne $expected) {
+            throw "Incorrect Python on PATH"
+          }
+
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "Missing completion marker: $marker"
+          }
+
+          $required = @(
+            'include\Python.h',
+            'include\pyconfig.h',
+            'Lib\compileall.py',
+            'Lib\py_compile.py'
+          )
+
+          if ($env:EXPECTED_DEBUG -eq 'true') {
+            $required += 'python314_d.dll'
+            $required += 'libs\python314_d.lib'
+          } else {
+            $required += 'python314.dll'
+            $required += 'libs\python314.lib'
+          }
+
+          foreach ($file in $required) {
+            $fullPath = Join-Path $installDir $file
+
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+              throw "Missing required component: $fullPath"
+            }
+
+            Write-Host "Verified: $fullPath"
+          }
+
+          @'
+          import os
+          import sys
+          import sysconfig
+
+          expected_debug = os.environ["EXPECTED_DEBUG"] == "true"
+          actual_debug = hasattr(sys, "gettotalrefcount")
+
+          print("Python version:", sys.version)
+          print("Python executable:", sys.executable)
+          print("Debug build:", actual_debug)
+          print("Standard library:", sysconfig.get_path("stdlib"))
+          print("Include directory:", sysconfig.get_path("include"))
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+
+          if actual_debug != expected_debug:
+              raise SystemExit("Incorrect Python build type")
+
+          if sysconfig.get_platform() != "win-amd64":
+              raise SystemExit("Unexpected hardware architecture")
+          '@ | & $env:SELECTED_PYTHON -I -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python runtime verification failed"
+          }
+
+      - name: Verify pip
+        shell: pwsh
+        run: |
+          python -I -m pip --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Pip verification failed"
+          }
+
+      - name: Show CPython debug diagnostics
+        if: matrix.debug == 'true'
+        shell: pwsh
+        run: |
+          python -I -X showrefcount -c "import sys; print('Debug interpreter:', sys.executable); print('Live reference count:', sys.gettotalrefcount())"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Debug runtime diagnostics failed"
+          }
+
+      - name: Verify fresh standard-library precompilation
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.cold.outputs.python-path }}
+        run: |
+          @'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          lib = Path(sys.base_prefix) / "Lib"
+          requested = os.environ["COLD_PRECOMPILE"] == "true"
+
+          print("========== Standard library ==========")
+          print("Directory:", lib)
+          print("Precompilation requested:", requested)
+
+          sources = [
+              lib / "colorsys.py",
+              lib / "calendar.py",
+              lib / "email" / "mime" / "text.py",
+          ]
+
+          for source in sources:
+              if not source.is_file():
+                  raise SystemExit(f"Missing source: {source}")
+
+              for level in ("", "1", "2"):
+                  bytecode = Path(
+                      importlib.util.cache_from_source(
+                          str(source), optimization=level
+                      )
+                  )
+
+                  print(
+                      f"Optimization {level or '0'}:",
+                      bytecode,
+                      "Present:", bytecode.is_file()
+                  )
+
+                  if requested:
+                      if not bytecode.is_file():
+                          raise SystemExit(f"Missing bytecode: {bytecode}")
+
+                      data = bytecode.read_bytes()
+
+                      if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                          raise SystemExit(f"Invalid bytecode: {bytecode}")
+
+          if requested:
+              print("Verified bytecode at optimization levels 0, 1 and 2")
+          else:
+              print("Precompilation was not requested.")
+              print("Existing bytecode is permitted.")
+          '@ | & $env:SELECTED_PYTHON -I -S -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Fresh precompilation verification failed"
+          }
+
+      - name: Prepare isolated cache-hit test
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.cold.outputs.python-path }}
+        run: |
+          @'
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.base_prefix).resolve()
+          cache = Path(os.environ["AGENT_TOOLSDIRECTORY"]).resolve()
+
+          if not root.is_relative_to(cache):
+              raise SystemExit("Refusing to modify a non-test installation")
+
+          lib = root / "Lib"
+
+          for directory in (lib, lib / "site-packages"):
+              if not directory.is_dir():
+                  raise SystemExit(f"Missing directory: {directory}")
+
+              probe = directory / "_gha_compile_probe.py"
+
+              with probe.open("x", encoding="utf-8") as handle:
+                  handle.write("VALUE = 42\n")
+
+              print("Created isolated test source:", probe)
+          '@ | & $env:SELECTED_PYTHON -I -S -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to prepare cache-hit verification"
+          }
+
+      - name: Setup Python - existing tool cache
+        id: warm
+        uses: v-mahabaleshwars/setup-python@feature/precompiled-stdlib-debug-binaries
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+          windows-debug-build: ${{ matrix.debug }}
+          windows-precompile-stdlib: ${{ env.WARM_PRECOMPILE }}
+          update-environment: false
+          mirror: ${{ env.MIRROR }}
+
+      - name: Verify cached precompilation and exclusions
+        shell: pwsh
+        env:
+          COLD_PYTHON: ${{ steps.cold.outputs.python-path }}
+          WARM_PYTHON: ${{ steps.warm.outputs.python-path }}
+        run: |
+          if ($env:COLD_PYTHON -ne $env:WARM_PYTHON) {
+            throw "The cached Python installation changed"
+          }
+
+          @'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          lib = Path(sys.base_prefix) / "Lib"
+          expected = os.environ["WARM_PRECOMPILE"] == "true"
+
+          print("========== Cache-hit validation ==========")
+          print("Executable:", sys.executable)
+          print("Precompilation requested:", expected)
+
+          for directory in (lib, lib / "site-packages"):
+              source = directory / "_gha_compile_probe.py"
+
+              if not source.is_file():
+                  raise SystemExit(f"Cache probe disappeared: {source}")
+
+              should_compile = expected and directory == lib
+
+              for level in ("", "1", "2"):
+                  bytecode = Path(
+                      importlib.util.cache_from_source(
+                          str(source), optimization=level
+                      )
+                  )
+
+                  present = bytecode.is_file()
+
+                  print(
+                      f"Optimization {level or '0'}:",
+                      bytecode,
+                      "Present:", present,
+                      "Expected:", should_compile
+                  )
+
+                  if present != should_compile:
+                      raise SystemExit(f"Unexpected bytecode result: {bytecode}")
+
+                  if present:
+                      data = bytecode.read_bytes()
+
+                      if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                          raise SystemExit(f"Invalid bytecode: {bytecode}")
+
+          if not expected:
+              source = lib / "colorsys.py"
+
+              for level in ("", "1", "2"):
+                  existing = Path(
+                      importlib.util.cache_from_source(
+                          str(source), optimization=level
+                      )
+                  )
+
+                  if not existing.is_file():
+                      raise SystemExit("Existing bytecode was removed")
+
+          print("Cache-hit precompilation behavior verified")
+          print("Third-party site-packages exclusion verified")
+          '@ | & $env:WARM_PYTHON -I -S -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cached precompilation verification failed"
+          }
+
+      - name: Write validation summary
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.cold.outputs.python-path }}
+        run: |
+          @"
+          ## Windows Python validation
+
+          | Configuration | Result |
+          |---|---|
+          | Python version | $env:PYTHON_VERSION |
+          | Debug build | $env:EXPECTED_DEBUG |
+          | Fresh precompilation requested | $env:COLD_PRECOMPILE |
+          | Cached precompilation requested | $env:WARM_PRECOMPILE |
+          | Python executable | $env:SELECTED_PYTHON |
+          | Interpreter verification | Passed |
+          | Development components | Passed |
+          | Pip | Passed |
+          | Bytecode verification | Passed |
+          | Cache-hit behavior | Passed |
+          | Site-packages exclusion | Passed |
+          "@ >> $env:GITHUB_STEP_SUMMARY
