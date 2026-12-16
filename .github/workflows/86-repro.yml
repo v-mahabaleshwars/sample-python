@@ -76,7 +76,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Python verification failed"
           }
+
       - name: Show CPython debug reference counts
-            if: matrix.debug_build == 'true'
-            shell: pwsh
-            run: python -I -X showrefcount -c "print('Running CPython debug build')"
+        if: ${{ matrix.debug_build == 'true' }}
+        shell: pwsh
+        run: |
+          python -I -X showrefcount -c "print('Running CPython debug build')"
