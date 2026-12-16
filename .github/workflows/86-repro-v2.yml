@@ -38,7 +38,7 @@ jobs:
 
       - name: Setup Python - fresh installation
         id: cold
-        uses: v-mahabaleshwars/setup-python@802fcfe9d62e69c44ea59122951903490411cf8d
+        uses: v-mahabaleshwars/setup-python@feature/precompiled-stdlib-debug-binaries
         with:
           python-version: ${{ matrix.version }}
           architecture: x64
@@ -169,7 +169,7 @@ jobs:
 
       - name: Setup Python - existing tool cache
         id: warm
-        uses: v-mahabaleshwars/setup-python@802fcfe9d62e69c44ea59122951903490411cf8d
+        uses: v-mahabaleshwars/setup-python@feature/precompiled-stdlib-debug-binaries
         with:
           python-version: ${{ matrix.version }}
           architecture: x64
