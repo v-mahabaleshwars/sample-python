@@ -1,0 +1,267 @@
+name: Validate Python 3.15 and 3.16 precompilation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Python ${{ matrix.version }} | Precompile=${{ matrix.precompile }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.15.3', '3.16.0-alpha.3']
+        precompile: ['false', 'true']
+
+    env:
+      PYTHON_VERSION: ${{ matrix.version }}
+      COLD_PRECOMPILE: ${{ matrix.precompile }}
+      WARM_PRECOMPILE: ${{ matrix.precompile == 'false' && 'true' || 'false' }}
+
+    steps:
+      - name: Create isolated tool cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'python-version-validation'
+
+          if (Test-Path -LiteralPath $cache) {
+            throw "Expected an empty tool cache: $cache"
+          }
+
+          New-Item -ItemType Directory -Path $cache | Out-Null
+          "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+      - name: Setup Python - fresh installation
+        id: cold
+        uses: v-mahabaleshwars/setup-python@802fcfe9d62e69c44ea59122951903490411cf8d
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: false
+          windows-precompile-stdlib: ${{ matrix.precompile }}
+
+      - name: Verify installation and fresh bytecode
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.cold.outputs.python-path }}
+          SELECTED_VERSION: ${{ steps.cold.outputs.python-version }}
+        run: |
+          $root = Join-Path $env:AGENT_TOOLSDIRECTORY "Python\$env:PYTHON_VERSION"
+          $expected = Join-Path $root 'x64\python.exe'
+
+          Write-Host "Requested version: $env:PYTHON_VERSION"
+          Write-Host "Selected version: $env:SELECTED_VERSION"
+          Write-Host "Python executable: $env:SELECTED_PYTHON"
+
+          if ($env:SELECTED_VERSION -ne $env:PYTHON_VERSION) {
+            throw "Incorrect Python version output"
+          }
+
+          if ($env:SELECTED_PYTHON -ne $expected) {
+            throw "Incorrect python-path output"
+          }
+
+          if ((Get-Command python).Path -ne $expected) {
+            throw "Incorrect Python on PATH"
+          }
+
+          if (-not (Test-Path (Join-Path $root 'x64.complete'))) {
+            throw "Missing completion marker"
+          }
+
+          @'
+          import importlib.util
+          import os
+          import sys
+          import sysconfig
+          from pathlib import Path
+
+          expected = os.environ["PYTHON_VERSION"].replace("-alpha.", "a")
+          requested = os.environ["COLD_PRECOMPILE"] == "true"
+
+          print("Runtime version:", sys.version)
+          print("Executable:", sys.executable)
+          print("Platform:", sysconfig.get_platform())
+          print("Debug build:", hasattr(sys, "gettotalrefcount"))
+          print("Precompilation requested:", requested)
+
+          if sys.version.split()[0] != expected:
+              raise SystemExit("Incorrect runtime version")
+
+          if hasattr(sys, "gettotalrefcount"):
+              raise SystemExit("Unexpected debug interpreter")
+
+          if sysconfig.get_platform() != "win-amd64":
+              raise SystemExit("Incorrect architecture")
+
+          root = Path(sys.base_prefix).resolve()
+          cache = Path(os.environ["AGENT_TOOLSDIRECTORY"]).resolve()
+
+          if not root.is_relative_to(cache):
+              raise SystemExit("Unexpected installation directory")
+
+          lib = root / "Lib"
+          abi = f"{sys.version_info.major}{sys.version_info.minor}"
+
+          required = [
+              root / "include" / "Python.h",
+              root / "include" / "pyconfig.h",
+              root / "libs" / f"python{abi}.lib",
+              root / f"python{abi}.dll",
+              lib / "compileall.py",
+              lib / "py_compile.py",
+          ]
+
+          for file in required:
+              if not file.is_file():
+                  raise SystemExit(f"Missing component: {file}")
+              print("Verified:", file)
+
+          for relative in ("colorsys.py", "calendar.py", "email/mime/text.py"):
+              source = lib / relative
+
+              if not source.is_file():
+                  raise SystemExit(f"Missing source: {source}")
+
+              for level in ("", "1", "2"):
+                  pyc = Path(importlib.util.cache_from_source(
+                      str(source), optimization=level
+                  ))
+
+                  print(f"Optimization {level or '0'}: {pyc} Present: {pyc.is_file()}")
+
+                  if requested:
+                      if not pyc.is_file():
+                          raise SystemExit(f"Missing bytecode: {pyc}")
+
+                      data = pyc.read_bytes()
+                      if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                          raise SystemExit(f"Invalid bytecode: {pyc}")
+
+          for directory in (lib, lib / "site-packages"):
+              probe = directory / "_gha_compile_probe.py"
+              with probe.open("x", encoding="utf-8") as file:
+                  file.write("VALUE = 42\n")
+
+              print("Created probe:", probe)
+
+          print("Fresh installation validation passed")
+          '@ | & $env:SELECTED_PYTHON -I -S -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Fresh installation validation failed"
+          }
+
+      - name: Verify pip
+        shell: pwsh
+        run: |
+          python -I -m pip --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Pip verification failed"
+          }
+
+      - name: Setup Python - existing tool cache
+        id: warm
+        uses: v-mahabaleshwars/setup-python@802fcfe9d62e69c44ea59122951903490411cf8d
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: false
+          windows-precompile-stdlib: ${{ env.WARM_PRECOMPILE }}
+          update-environment: false
+
+      - name: Verify cached precompilation
+        shell: pwsh
+        env:
+          COLD_PYTHON: ${{ steps.cold.outputs.python-path }}
+          WARM_PYTHON: ${{ steps.warm.outputs.python-path }}
+        run: |
+          if ($env:COLD_PYTHON -ne $env:WARM_PYTHON) {
+            throw "Cached interpreter changed"
+          }
+
+          @'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          lib = Path(sys.base_prefix) / "Lib"
+          expected = os.environ["WARM_PRECOMPILE"] == "true"
+
+          print("Python:", sys.version)
+          print("Cached precompilation requested:", expected)
+
+          for directory in (lib, lib / "site-packages"):
+              source = directory / "_gha_compile_probe.py"
+
+              if not source.is_file():
+                  raise SystemExit(f"Missing probe: {source}")
+
+              should_compile = expected and directory == lib
+
+              for level in ("", "1", "2"):
+                  pyc = Path(importlib.util.cache_from_source(
+                      str(source), optimization=level
+                  ))
+
+                  present = pyc.is_file()
+
+                  print(
+                      f"Optimization {level or '0'}:",
+                      pyc,
+                      "Present:", present,
+                      "Expected:", should_compile
+                  )
+
+                  if present != should_compile:
+                      raise SystemExit(f"Unexpected bytecode: {pyc}")
+
+                  if present:
+                      data = pyc.read_bytes()
+                      if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                          raise SystemExit(f"Invalid bytecode: {pyc}")
+
+          if not expected:
+              for level in ("", "1", "2"):
+                  existing = Path(importlib.util.cache_from_source(
+                      str(lib / "colorsys.py"), optimization=level
+                  ))
+
+                  if not existing.is_file():
+                      raise SystemExit("Existing bytecode was removed")
+
+          print("Cache-hit validation passed")
+          print("Site-packages exclusion verified")
+          '@ | & $env:WARM_PYTHON -I -S -B -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cache-hit validation failed"
+          }
+
+      - name: Write validation summary
+        shell: pwsh
+        run: |
+          @"
+          ## Windows Python validation
+
+          | Configuration | Result |
+          |---|---|
+          | Python version | $env:PYTHON_VERSION |
+          | Architecture | x64 |
+          | Fresh precompilation | $env:COLD_PRECOMPILE |
+          | Cached precompilation | $env:WARM_PRECOMPILE |
+          | Runtime verification | Passed |
+          | Development components | Passed |
+          | Bytecode verification | Passed |
+          | Cache-hit validation | Passed |
+          | Site-packages exclusion | Passed |
+          "@ >> $env:GITHUB_STEP_SUMMARY
