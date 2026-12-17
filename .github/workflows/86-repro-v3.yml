@@ -1,90 +1,37 @@
-name: Windows CPython debug and standard-library precompilation
+name: Test Windows CPython debug and precompilation from build artifacts
 
 on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
-env:
-  MIRROR: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/refs/heads/windows-debug-mirror
-  RELEASE_ONLY: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/refs/heads/windows-release-only-mirror
-
 jobs:
-  preflight:
-    name: Check both manifests and the four installation ZIPs
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      versions: ${{ steps.check.outputs.versions }}
-    steps:
-      - name: Reject missing assets and nested Actions ZIPs
-        id: check
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import io, json, os, zipfile
-          from urllib.error import URLError
-          from urllib.request import urlopen
-
-          versions = ["3.15.3", "3.16.0-alpha.3"]
-          repo = "https://github.com/v-mahabaleshwars/python-versions"
-          manifests = {}
-          for key in ("MIRROR", "RELEASE_ONLY"):
-              with urlopen(os.environ[key] + "/versions-manifest.json", timeout=30) as response:
-                  manifests[key] = json.load(response)
-
-          errors = []
-          for version in versions:
-              for key, arches in (("MIRROR", ["x64", "x64-debug"]), ("RELEASE_ONLY", ["x64"])):
-                  entries = [entry for entry in manifests[key] if entry["version"] == version]
-                  if len(entries) != 1 or entries[0]["stable"] != ("-" not in version):
-                      errors.append(f"{key}: missing, duplicate or incorrectly marked release for {version}")
-                      continue
-                  files = [f for f in entries[0]["files"] if f["platform"] == "win32"]
-                  if sorted(f["arch"] for f in files) != arches:
-                      errors.append(f"{key}: expected {arches} for Windows {version}")
-                      continue
-                  for item in files:
-                      name = f"python-{version}-win32-{item['arch']}.zip"
-                      url = f"{repo}/releases/download/windows-debug-{version}-test/{name}"
-                      if item["filename"] != name or item["download_url"] != url:
-                          errors.append(f"{key}: incorrect filename or download URL for {name}")
-                          continue
-                      if key == "RELEASE_ONLY":
-                          continue  # Same release ZIP as the positive mirror.
-                      try:
-                          with urlopen(url, timeout=90) as response:
-                              with zipfile.ZipFile(io.BytesIO(response.read())) as package:
-                                  if "setup.ps1" not in package.namelist():
-                                      errors.append(f"{name}: no root setup.ps1. Upload the inner installation ZIP.")
-                                  else:
-                                      print(f"Found root setup.ps1: {name}")
-                      except (URLError, TimeoutError, zipfile.BadZipFile) as error:
-                          errors.append(f"{name}: {error}")
-
-          if errors:
-              raise SystemExit("\n".join(errors))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("versions=" + json.dumps(versions), file=output)
-          PY
-
   validate:
-    needs: preflight
     name: ${{ matrix.version }} | debug=${{ matrix.debug }} | fresh precompile=${{ matrix.precompile }}
     runs-on: windows-2022
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        version: ${{ fromJSON(needs.preflight.outputs.versions) }}
+        version: ['3.15.3', '3.16.0-alpha.3']
         debug: ['false', 'true']
         precompile: ['false', 'true']
+        # Both package runs used the same commit as the integration tests below.
+        include:
+          - version: '3.15.3'
+            build_run: '49871234871'
+            artifact_ids: '17033083238,17033407668'
+          - version: '3.16.0-alpha.3'
+            build_run: '49871998024'
+            artifact_ids: '17034047919,17035171030'
     defaults:
       run:
         shell: pwsh
     env:
       VERSION: ${{ matrix.version }}
+      BUILD_RUN: ${{ matrix.build_run }}
       DEBUG_BUILD: ${{ matrix.debug }}
       COLD_COMPILE: ${{ matrix.precompile }}
       WARM_COMPILE: ${{ matrix.precompile == 'true' && 'false' || 'true' }}
@@ -92,9 +39,80 @@ jobs:
     steps:
       - name: Create an empty job-local Python tool cache
         run: |
+          if ($env:GITHUB_REPOSITORY -ne 'v-mahabaleshwars/python-versions') {
+            throw 'Run this workflow in v-mahabaleshwars/python-versions, where the package artifacts were built.'
+          }
           $cache = Join-Path $env:RUNNER_TEMP 'python-feature-validation'
           New-Item -ItemType Directory -Path $cache -ErrorAction Stop | Out-Null
           "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+      - name: Download and unwrap both Actions artifacts from run ${{ matrix.build_run }}
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.build_run }}
+          artifact-ids: ${{ matrix.artifact_ids }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/python-mirror/packages
+
+      - name: Check both installation ZIPs and start a loopback-only mirror
+        id: mirror
+        working-directory: ${{ runner.temp }}/python-mirror
+        run: |
+          @'
+          import json, os, zipfile
+          from functools import partial
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          packages = Path("packages")
+          files = []
+          handler = partial(SimpleHTTPRequestHandler, directory=str(packages.resolve()))
+          with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+              base = f"http://127.0.0.1:{server.server_port}"
+              for arch in ("x64", "x64-debug"):
+                  name = f"python-{version}-win32-{arch}.zip"
+                  path = packages / name
+                  if not path.is_file():
+                      raise SystemExit(f"Missing inner package {name} in build run {os.environ['BUILD_RUN']}")
+                  with zipfile.ZipFile(path) as package:
+                      if "setup.ps1" not in package.namelist() or not package.getinfo("setup.ps1").file_size:
+                          raise SystemExit(f"{name}: expected a nonempty setup.ps1 at the ZIP root")
+                  files.append(dict(filename=name, platform="win32", arch=arch, download_url=f"{base}/{name}"))
+
+              for folder, variants in (("full", files), ("release-only", files[:1])):
+                  target = packages / folder
+                  target.mkdir()
+                  entry = dict(version=version, stable="-" not in version, files=variants,
+                               release_url=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['BUILD_RUN']}")
+                  (target / "versions-manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+
+              Path("ready.tmp").write_text(base, encoding="ascii")
+              Path("ready.tmp").rename("ready.txt")
+              server.serve_forever()
+          '@ | Set-Content -LiteralPath mirror.py -Encoding utf8
+
+          $server = Start-Process -FilePath (Get-Command python.exe).Source `
+            -ArgumentList '-I', 'mirror.py' -WorkingDirectory $PWD.Path `
+            -RedirectStandardOutput mirror.out -RedirectStandardError mirror.err -PassThru
+          "pid=$($server.Id)" >> $env:GITHUB_OUTPUT
+          $deadline = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path -LiteralPath ready.txt)) {
+            if ($server.HasExited -or (Get-Date) -ge $deadline) {
+              throw "Package mirror failed to start: $(Get-Content mirror.err -Raw)"
+            }
+            Start-Sleep -Milliseconds 200
+          }
+          $base = Get-Content -LiteralPath ready.txt -Raw
+          $full = Invoke-RestMethod "$base/full/versions-manifest.json" -NoProxy -TimeoutSec 5
+          $release = Invoke-RestMethod "$base/release-only/versions-manifest.json" -NoProxy -TimeoutSec 5
+          if (($full.files.arch -join ',') -ne 'x64,x64-debug' -or ($release.files.arch -join ',') -ne 'x64') {
+            throw 'Unexpected variants in the local manifests'
+          }
+          "MIRROR=$base/full" >> $env:GITHUB_ENV
+          "RELEASE_ONLY=$base/release-only" >> $env:GITHUB_ENV
 
       - name: Install the requested variant into the empty cache
         id: cold
@@ -243,6 +261,10 @@ jobs:
           OUTCOME: ${{ steps.missing.outcome }}
           UNEXPECTED_PYTHON: ${{ steps.missing.outputs.python-path }}
         run: |
+          $release = Invoke-RestMethod "$env:RELEASE_ONLY/versions-manifest.json" -NoProxy -TimeoutSec 5
+          if ($release[0].version -ne $env:VERSION -or ($release[0].files.arch -join ',') -ne 'x64') {
+            throw 'The negative test requires a working release-only manifest for this version'
+          }
           $root = $env:VERSION_ROOT
           if ($env:OUTCOME -ne 'failure' -or $env:UNEXPECTED_PYTHON -or
               (Test-Path "$root\x64-debug") -or (Test-Path "$root\x64-debug.complete") -or
@@ -262,11 +284,21 @@ jobs:
           windows-precompile-stdlib: false
           mirror: ${{ env.MIRROR }}
 
-      - name: Check both installation orders and the MSVC Debug extension
+      - name: Stop the runner-local package mirror
+        if: always() && steps.mirror.outputs.pid != ''
+        env:
+          MIRROR_PID: ${{ steps.mirror.outputs.pid }}
+        run: |
+          $server = Get-Process -Id $env:MIRROR_PID -ErrorAction Ignore
+          if ($server -and $server.ProcessName -eq 'python') {
+            Stop-Process -InputObject $server -ErrorAction Stop
+          }
+          Get-Content (Join-Path $env:RUNNER_TEMP 'python-mirror/mirror.err')
+
+      - name: Check out the tests from the package build commit
         if: matrix.precompile == 'false'
         uses: actions/checkout@v7
         with:
-          repository: v-mahabaleshwars/python-versions
           ref: 1467d0401a54f4d3efc464cfbd71e2baa029d65a
           path: package-tests
           submodules: true
@@ -301,6 +333,7 @@ jobs:
       - name: Summarize verified configuration
         run: |
           "### CPython $env:VERSION on Windows x64" >> $env:GITHUB_STEP_SUMMARY
+          "- Source: [Build artifacts]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN) via a runner-local mirror" >> $env:GITHUB_STEP_SUMMARY
           "- First variant: $env:FIRST_ARCH" >> $env:GITHUB_STEP_SUMMARY
           "- Precompile: fresh=$env:COLD_COMPILE, cached=$env:WARM_COMPILE" >> $env:GITHUB_STEP_SUMMARY
           "- Bytecode: levels 0/1/2 and site-packages exclusion verified" >> $env:GITHUB_STEP_SUMMARY
