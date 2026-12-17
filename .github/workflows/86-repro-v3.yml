@@ -1,0 +1,312 @@
+name: Windows CPython debug and standard-library precompilation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MIRROR: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/refs/heads/windows-debug-mirror
+  RELEASE_ONLY: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/refs/heads/windows-release-only-mirror
+
+jobs:
+  preflight:
+    name: Check both manifests and the four installation ZIPs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      versions: ${{ steps.check.outputs.versions }}
+    steps:
+      - name: Reject missing assets and nested Actions ZIPs
+        id: check
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import io, json, os, zipfile
+          from urllib.error import URLError
+          from urllib.request import urlopen
+
+          versions = ["3.15.3", "3.16.0-alpha.3"]
+          repo = "https://github.com/v-mahabaleshwars/python-versions"
+          manifests = {}
+          for key in ("MIRROR", "RELEASE_ONLY"):
+              with urlopen(os.environ[key] + "/versions-manifest.json", timeout=30) as response:
+                  manifests[key] = json.load(response)
+
+          errors = []
+          for version in versions:
+              for key, arches in (("MIRROR", ["x64", "x64-debug"]), ("RELEASE_ONLY", ["x64"])):
+                  entries = [entry for entry in manifests[key] if entry["version"] == version]
+                  if len(entries) != 1 or entries[0]["stable"] != ("-" not in version):
+                      errors.append(f"{key}: missing, duplicate or incorrectly marked release for {version}")
+                      continue
+                  files = [f for f in entries[0]["files"] if f["platform"] == "win32"]
+                  if sorted(f["arch"] for f in files) != arches:
+                      errors.append(f"{key}: expected {arches} for Windows {version}")
+                      continue
+                  for item in files:
+                      name = f"python-{version}-win32-{item['arch']}.zip"
+                      url = f"{repo}/releases/download/windows-debug-{version}-test/{name}"
+                      if item["filename"] != name or item["download_url"] != url:
+                          errors.append(f"{key}: incorrect filename or download URL for {name}")
+                          continue
+                      if key == "RELEASE_ONLY":
+                          continue  # Same release ZIP as the positive mirror.
+                      try:
+                          with urlopen(url, timeout=90) as response:
+                              with zipfile.ZipFile(io.BytesIO(response.read())) as package:
+                                  if "setup.ps1" not in package.namelist():
+                                      errors.append(f"{name}: no root setup.ps1. Upload the inner installation ZIP.")
+                                  else:
+                                      print(f"Found root setup.ps1: {name}")
+                      except (URLError, TimeoutError, zipfile.BadZipFile) as error:
+                          errors.append(f"{name}: {error}")
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("versions=" + json.dumps(versions), file=output)
+          PY
+
+  validate:
+    needs: preflight
+    name: ${{ matrix.version }} | debug=${{ matrix.debug }} | fresh precompile=${{ matrix.precompile }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.preflight.outputs.versions) }}
+        debug: ['false', 'true']
+        precompile: ['false', 'true']
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ matrix.version }}
+      DEBUG_BUILD: ${{ matrix.debug }}
+      COLD_COMPILE: ${{ matrix.precompile }}
+      WARM_COMPILE: ${{ matrix.precompile == 'true' && 'false' || 'true' }}
+      PEER_DEBUG: ${{ matrix.debug == 'true' && 'false' || 'true' }}
+    steps:
+      - name: Create an empty job-local Python tool cache
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'python-feature-validation'
+          New-Item -ItemType Directory -Path $cache -ErrorAction Stop | Out-Null
+          "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+      - name: Install the requested variant into the empty cache
+        id: cold
+        uses: v-mahabaleshwars/setup-python@3ef7031276709c5706f5f91a1fd2135026017f24
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: ${{ matrix.debug }}
+          windows-precompile-stdlib: ${{ matrix.precompile }}
+          mirror: ${{ matrix.debug == 'false' && matrix.precompile == 'false' && env.RELEASE_ONLY || env.MIRROR }}
+
+      - name: Verify PATH, outputs, runtime, development files, pip and fresh bytecode
+        env:
+          SELECTED: ${{ steps.cold.outputs.python-path }}
+          SELECTED_VERSION: ${{ steps.cold.outputs.python-version }}
+        run: |
+          $arch = if ($env:DEBUG_BUILD -eq 'true') { 'x64-debug' } else { 'x64' }
+          $peer = if ($arch -eq 'x64') { 'x64-debug' } else { 'x64' }
+          $root = Join-Path $env:AGENT_TOOLSDIRECTORY "Python\$env:VERSION"
+          $expected = Join-Path $root "$arch\python.exe"
+          if ($env:SELECTED_VERSION -ne $env:VERSION -or $env:SELECTED -ne $expected -or
+              (Get-Command python).Path -ne $expected) {
+            throw "Expected $expected on PATH and in python-path; got $env:SELECTED ($env:SELECTED_VERSION)"
+          }
+          if (-not (Test-Path "$root\$arch.complete" -PathType Leaf) -or
+              (Test-Path "$root\$peer.complete") -or (Test-Path "$root\$peer")) {
+            throw 'Unexpected tool cache state after the first installation'
+          }
+          "VERSION_ROOT=$root" >> $env:GITHUB_ENV
+          "FIRST_ARCH=$arch" >> $env:GITHUB_ENV
+          "PEER_ARCH=$peer" >> $env:GITHUB_ENV
+
+          @'
+          import importlib.util, os, sys, sysconfig
+          from pathlib import Path
+
+          debug = os.environ["DEBUG_BUILD"] == "true"
+          requested = os.environ["COLD_COMPILE"] == "true"
+          version = os.environ["VERSION"].replace("-alpha.", "a")
+          root = Path(os.environ["SELECTED"]).resolve().parent
+          cache = Path(os.environ["AGENT_TOOLSDIRECTORY"]).resolve()
+          lib = root / "Lib"
+          print("Runtime:", sys.version, "Debug:", hasattr(sys, "gettotalrefcount"))
+          print("Interpreter:", sys.executable, "Fresh precompile:", requested)
+          assert sys.implementation.name == "cpython" and sys.version.split()[0] == version
+          assert hasattr(sys, "gettotalrefcount") == debug
+          assert sysconfig.get_platform() == "win-amd64" and not sysconfig.get_config_var("Py_GIL_DISABLED")
+          assert Path(sys.executable).resolve() == root / "python.exe"
+          assert Path(sys.base_prefix).resolve() == root and root.is_relative_to(cache)
+          assert Path(sysconfig.get_path("stdlib")).resolve() == lib
+
+          abi = f"{sys.version_info.major}{sys.version_info.minor}"
+          stem = f"python{abi}" + ("_d" if debug else "")
+          for relative in ("include/Python.h", "include/pyconfig.h", f"{stem}.dll",
+                           f"libs/{stem}.lib", "Lib/compileall.py", "Lib/py_compile.py"):
+              assert (root / relative).is_file(), f"Missing {root / relative}"
+
+          for name in ("colorsys.py", "calendar.py", "email/mime/text.py"):
+              source = lib / name
+              assert source.is_file(), source
+              for level in ("", "1", "2"):
+                  pyc = Path(importlib.util.cache_from_source(str(source), optimization=level))
+                  print(name, "optimization", level or "0", "present:", pyc.is_file())
+                  if requested:
+                      data = pyc.read_bytes()
+                      assert len(data) > 16 and data[:4] == importlib.util.MAGIC_NUMBER, pyc
+
+          # Existing bytecode is allowed when disabled. New probes start with none.
+          for directory in (lib, lib / "site-packages"):
+              assert directory.resolve().is_relative_to(root), directory
+              probe = directory / "_gha_feature_probe.py"
+              with probe.open("x", encoding="utf-8") as f:
+                  f.write("VALUE = 42\n")
+              for level in ("", "1", "2"):
+                  assert not Path(importlib.util.cache_from_source(str(probe), optimization=level)).exists()
+          '@ | & $env:SELECTED -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Fresh installation checks failed' }
+          & $env:SELECTED -I -B -m pip --version
+          if ($LASTEXITCODE -ne 0) { throw 'pip verification failed' }
+
+      - name: Reuse the same installation with the opposite precompilation setting
+        id: warm
+        uses: v-mahabaleshwars/setup-python@3ef7031276709c5706f5f91a1fd2135026017f24
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: ${{ matrix.debug }}
+          windows-precompile-stdlib: ${{ env.WARM_COMPILE }}
+          update-environment: false
+          mirror: ${{ env.MIRROR }}
+
+      - name: Check cache reuse, optimization levels 0/1/2 and site-packages exclusion
+        env:
+          FIRST: ${{ steps.cold.outputs.python-path }}
+          SELECTED: ${{ steps.warm.outputs.python-path }}
+          SELECTED_VERSION: ${{ steps.warm.outputs.python-version }}
+        run: |
+          if ($env:SELECTED -ne $env:FIRST -or $env:SELECTED_VERSION -ne $env:VERSION -or
+              (Get-Command python).Path -ne $env:FIRST) {
+            throw 'Cache-hit selection changed'
+          }
+          @'
+          import importlib.util, os, sys
+          from pathlib import Path
+
+          lib = Path(sys.base_prefix).resolve() / "Lib"
+          assert lib == Path(os.environ["FIRST"]).resolve().parent / "Lib"
+          assert hasattr(sys, "gettotalrefcount") == (os.environ["DEBUG_BUILD"] == "true")
+          requested = os.environ["WARM_COMPILE"] == "true"
+          for directory in (lib, lib / "site-packages"):
+              probe = directory / "_gha_feature_probe.py"
+              assert probe.is_file(), f"Cache probe disappeared: {probe}"
+              expected = requested and directory == lib
+              for level in ("", "1", "2"):
+                  pyc = Path(importlib.util.cache_from_source(str(probe), optimization=level))
+                  print(pyc, "present:", pyc.is_file(), "expected:", expected)
+                  assert pyc.is_file() == expected, pyc
+                  if expected:
+                      data = pyc.read_bytes()
+                      assert len(data) > 16 and data[:4] == importlib.util.MAGIC_NUMBER, pyc
+          # One of the two calls requested precompilation. Turning it off must not delete caches.
+          for level in ("", "1", "2"):
+              pyc = Path(importlib.util.cache_from_source(str(lib / "colorsys.py"), optimization=level))
+              assert pyc.is_file() and pyc.read_bytes()[:4] == importlib.util.MAGIC_NUMBER, pyc
+          '@ | & $env:SELECTED -I -S -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Cache-hit checks failed' }
+
+      - name: Request unavailable debug build from the release-only mirror (expected failure)
+        if: matrix.debug == 'false' && matrix.precompile == 'false'
+        id: missing
+        continue-on-error: true
+        uses: v-mahabaleshwars/setup-python@3ef7031276709c5706f5f91a1fd2135026017f24
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: true
+          windows-precompile-stdlib: false
+          mirror: ${{ env.RELEASE_ONLY }}
+
+      - name: Confirm no fallback and no partial debug cache
+        if: matrix.debug == 'false' && matrix.precompile == 'false'
+        env:
+          OUTCOME: ${{ steps.missing.outcome }}
+          UNEXPECTED_PYTHON: ${{ steps.missing.outputs.python-path }}
+        run: |
+          $root = $env:VERSION_ROOT
+          if ($env:OUTCOME -ne 'failure' -or $env:UNEXPECTED_PYTHON -or
+              (Test-Path "$root\x64-debug") -or (Test-Path "$root\x64-debug.complete") -or
+              -not (Test-Path "$root\x64.complete") -or (Get-Command python).Path -ne "$root\x64\python.exe") {
+            throw 'Missing debug build did not leave the release installation intact'
+          }
+
+      - name: Install the other variant alongside the first
+        if: matrix.precompile == 'false'
+        id: peer
+        uses: v-mahabaleshwars/setup-python@3ef7031276709c5706f5f91a1fd2135026017f24
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+          windows-debug-build: ${{ env.PEER_DEBUG }}
+          windows-precompile-stdlib: false
+          mirror: ${{ env.MIRROR }}
+
+      - name: Check both installation orders and the MSVC Debug extension
+        if: matrix.precompile == 'false'
+        uses: actions/checkout@v7
+        with:
+          repository: v-mahabaleshwars/python-versions
+          ref: 1467d0401a54f4d3efc464cfbd71e2baa029d65a
+          path: package-tests
+          submodules: true
+          persist-credentials: false
+
+      - name: Run package checks for the selected variant and its peer
+        if: matrix.precompile == 'false'
+        working-directory: package-tests/tests
+        env:
+          SELECTED: ${{ steps.peer.outputs.python-path }}
+        run: |
+          $env:RUNNER_TOOL_CACHE = $env:AGENT_TOOLSDIRECTORY
+          Install-Module Pester -Force -Scope CurrentUser -SkipPublisherCheck -ErrorAction Stop
+          Import-Module Pester -ErrorAction Stop
+          $container = New-PesterContainer -Path './python-tests.ps1' -Data @{
+            Version = $env:VERSION
+            Platform = 'win32'
+            Architecture = $env:PEER_ARCH
+            WindowsPeerArch = $env:FIRST_ARCH
+            PythonPath = $env:SELECTED
+          }
+          $result = Invoke-Pester -Container $container -PassThru
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0) {
+            throw 'Coexistence or package validation failed'
+          }
+          if ($env:PEER_DEBUG -eq 'true' -and -not ($result.Tests | Where-Object {
+            $_.Name -eq 'Builds and imports an MSVC Debug extension' -and $_.Result -eq 'Passed'
+          })) {
+            throw 'The MSVC Debug extension test did not pass'
+          }
+
+      - name: Summarize verified configuration
+        run: |
+          "### CPython $env:VERSION on Windows x64" >> $env:GITHUB_STEP_SUMMARY
+          "- First variant: $env:FIRST_ARCH" >> $env:GITHUB_STEP_SUMMARY
+          "- Precompile: fresh=$env:COLD_COMPILE, cached=$env:WARM_COMPILE" >> $env:GITHUB_STEP_SUMMARY
+          "- Bytecode: levels 0/1/2 and site-packages exclusion verified" >> $env:GITHUB_STEP_SUMMARY
+          if ($env:COLD_COMPILE -eq 'false') {
+            "- Coexistence: $env:FIRST_ARCH then $env:PEER_ARCH" >> $env:GITHUB_STEP_SUMMARY
+            if ($env:PEER_DEBUG -eq 'true') {
+              "- Missing debug rejected; MSVC Debug extension built and imported" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
