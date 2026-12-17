@@ -1,0 +1,87 @@
+name: Test Windows Python CompileAll
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-stdlib:
+    name: Python ${{ matrix.version }} - CompileAll
+    runs-on: windows-2022
+
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.14.11', '3.16.0-alpha.3']
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.version }}
+          architecture: x64
+          allow-prereleases: true
+
+      - name: Display Python version
+        run: python -VV
+
+      - name: Precompile standard library
+        shell: pwsh
+        run: |
+          $lib = Join-Path $env:pythonLocation 'Lib'
+
+          Write-Host "Standard library: $lib"
+          Write-Host "Optimization levels: 0, 1, 2"
+
+          $exclude = '(?i)[\\/](?:site-packages|test|tests|__pycache__|venv[\\/]scripts)[\\/]|badsyntax|bad_coding|py2_'
+
+          python -I -S -m compileall `
+            -q `
+            -o 0 `
+            -o 1 `
+            -o 2 `
+            -x $exclude `
+            "$lib"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Standard library compilation failed"
+          }
+
+          Write-Host "Compilation completed successfully"
+
+      - name: Verify compiled bytecode
+        shell: python
+        run: |
+          import sys
+          import sysconfig
+          import importlib.util
+          from pathlib import Path
+
+          lib = Path(sysconfig.get_path("stdlib"))
+
+          print("Python version:", sys.version)
+          print("Python executable:", sys.executable)
+          print("Standard library:", lib)
+
+          for module in ("colorsys.py", "calendar.py", "email/mime/text.py"):
+              source = lib / module
+
+              for level in ("", "1", "2"):
+                  pyc = Path(importlib.util.cache_from_source(
+                      str(source), optimization=level
+                  ))
+
+                  print(f"Optimization {level or '0'}: {pyc}")
+                  print("Exists:", pyc.is_file())
+
+                  if not pyc.is_file():
+                      raise SystemExit(f"Missing bytecode: {pyc}")
+
+                  data = pyc.read_bytes()
+
+                  if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                      raise SystemExit(f"Invalid bytecode: {pyc}")
+
+          print("All bytecode validation checks passed")
