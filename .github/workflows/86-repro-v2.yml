@@ -43,7 +43,7 @@ jobs:
           python-version: ${{ matrix.version }}
           architecture: x64
           allow-prereleases: true
-          windows-debug-build: false
+          windows-debug-build: true
           windows-precompile-stdlib: ${{ matrix.precompile }}
 
       - name: Verify installation and fresh bytecode
@@ -174,7 +174,7 @@ jobs:
           python-version: ${{ matrix.version }}
           architecture: x64
           allow-prereleases: true
-          windows-debug-build: false
+          windows-debug-build: true
           windows-precompile-stdlib: ${{ env.WARM_PRECOMPILE }}
           update-environment: false
 
