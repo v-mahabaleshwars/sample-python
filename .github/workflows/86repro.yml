@@ -1,0 +1,49 @@
+name: Test Windows debug Python with precompiled stdlib
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: windows-2022
+    steps:
+      - name: Create a fresh Python tool cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $cache | Out-Null
+          "AGENT_TOOLSDIRECTORY=$cache" >> $env:GITHUB_ENV
+
+      - name: Set up debug Python and precompile the standard library
+        id: setup
+        uses: v-mahabaleshwars/setup-python@feature/precompiled-stdlib-debug-binaries
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+          windows-debug-build: 'true'
+          windows-precompile-stdlib: 'true'
+          mirror: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/windows-debug-mirror
+
+      - name: Verify debug interpreter and precompiled bytecode
+        shell: pwsh
+        env:
+          SELECTED_PYTHON: ${{ steps.setup.outputs.python-path }}
+        run: |
+          @'
+          import importlib.util
+          import sys
+          from pathlib import Path
+
+          if not hasattr(sys, "gettotalrefcount"):
+              raise SystemExit("Expected a CPython debug build")
+
+          source = Path(sys.base_prefix) / "Lib" / "colorsys.py"
+          for level in ("", "1", "2"):
+              cache = Path(importlib.util.cache_from_source(str(source), optimization=level))
+              data = cache.read_bytes()
+              if len(data) <= 16 or data[:4] != importlib.util.MAGIC_NUMBER:
+                  raise SystemExit(f"Invalid bytecode: {cache}")
+          '@ | & $env:SELECTED_PYTHON -I -S -B -
+          exit $LASTEXITCODE
