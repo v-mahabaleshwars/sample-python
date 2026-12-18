@@ -18,12 +18,12 @@ jobs:
         debug: ['false', 'true']
         precompile: ['false', 'true']
 
-    env:
-      PYTHON_VERSION: '3.14.11'
-      MIRROR: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/windows-debug-mirror
-      EXPECTED_DEBUG: ${{ matrix.debug }}
-      COLD_PRECOMPILE: ${{ matrix.precompile }}
-      WARM_PRECOMPILE: ${{ matrix.precompile == 'false' && 'true' || 'false' }}
+    # env:
+    #   PYTHON_VERSION: '3.14.11'
+    #   MIRROR: https://raw.githubusercontent.com/v-mahabaleshwars/python-versions/windows-debug-mirror
+    #   EXPECTED_DEBUG: ${{ matrix.debug }}
+    #   COLD_PRECOMPILE: ${{ matrix.precompile }}
+    #   WARM_PRECOMPILE: ${{ matrix.precompile == 'false' && 'true' || 'false' }}
 
     steps:
       - name: Create isolated Python tool cache
